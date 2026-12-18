@@ -1,5 +1,5 @@
 #define MyAppName "Hourly To-Do"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "AK Extensions"
 
 [Setup]

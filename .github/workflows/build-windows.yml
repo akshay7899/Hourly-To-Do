@@ -37,7 +37,7 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: HourlyTodo-Windows-Setup-v0.2.0
+          name: HourlyTodo-Windows-Setup-v0.2.1
           path: output/HourlyTodo-Setup.exe
           if-no-files-found: error
 

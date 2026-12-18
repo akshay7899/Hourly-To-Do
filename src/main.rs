@@ -8,6 +8,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use std::sync::mpsc::Receiver;
+
+#[cfg(windows)]
+enum TrayAction {
+    Show,
+    Exit,
+}
+
+// The named mutex guarantees one process per signed-in Windows session.
+// The named event lets a second launch ask the existing process to show its window.
+#[cfg(windows)]
+struct WindowsInstanceGuard {
+    mutex: windows_sys::Win32::Foundation::HANDLE,
+    activation_event: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl WindowsInstanceGuard {
+    fn activation_requested(&self) -> bool {
+        use windows_sys::Win32::System::Threading::{WaitForSingleObject, WAIT_OBJECT_0};
+        unsafe { WaitForSingleObject(self.activation_event, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsInstanceGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            CloseHandle(self.activation_event);
+            CloseHandle(self.mutex);
+        }
+    }
+}
+
 const COFFEE_URL: &str = "https://buymeacoffee.com/akextensions";
 const APP_DATA_FOLDER: &str = "HourlyTodo";
 const APP_DATA_FILE: &str = "tasks.json";
@@ -61,6 +97,10 @@ struct HourlyTodoApp {
     exit_requested: bool,
     #[cfg(windows)]
     _tray_icon: Option<tray_icon::TrayIcon>,
+    #[cfg(windows)]
+    tray_actions: Receiver<TrayAction>,
+    #[cfg(windows)]
+    _instance_guard: WindowsInstanceGuard,
 }
 
 impl HourlyTodoApp {
@@ -86,9 +126,53 @@ impl HourlyTodoApp {
         (saved.tasks, settings, path)
     }
 
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        #[cfg(windows)] instance_guard: WindowsInstanceGuard,
+    ) -> Self {
         let (tasks, settings, storage_path) = Self::load();
         apply_font_size(&cc.egui_ctx, settings.font_size);
+
+        // Keep the GUI timer ticking even when the main window is hidden in the tray.
+        // egui's Context is thread-safe and request_repaint wakes the native event loop.
+        let repaint_ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            repaint_ctx.request_repaint();
+        });
+
+        #[cfg(windows)]
+        let tray_actions = {
+            use tray_icon::{menu::MenuEvent, MouseButton, TrayIconEvent};
+            let (sender, receiver) = std::sync::mpsc::channel::<TrayAction>();
+
+            // Wake egui from the callback instead of depending on polling while hidden.
+            let click_sender = sender.clone();
+            let click_ctx = cc.egui_ctx.clone();
+            TrayIconEvent::set_event_handler(Some(move |event| {
+                if matches!(
+                    event,
+                    TrayIconEvent::Click { button: MouseButton::Left, .. }
+                        | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
+                ) {
+                    let _ = click_sender.send(TrayAction::Show);
+                    click_ctx.request_repaint();
+                }
+            }));
+
+            let menu_ctx = cc.egui_ctx.clone();
+            MenuEvent::set_event_handler(Some(move |event| {
+                let action = match event.id.as_ref() {
+                    "open" => TrayAction::Show,
+                    "exit" => TrayAction::Exit,
+                    _ => return,
+                };
+                let _ = sender.send(action);
+                menu_ctx.request_repaint();
+            }));
+
+            receiver
+        };
 
         #[cfg(windows)]
         let (tray_icon, status) = match create_tray_icon() {
@@ -116,6 +200,10 @@ impl HourlyTodoApp {
             exit_requested: false,
             #[cfg(windows)]
             _tray_icon: tray_icon,
+            #[cfg(windows)]
+            tray_actions,
+            #[cfg(windows)]
+            _instance_guard: instance_guard,
         }
     }
 
@@ -194,10 +282,15 @@ impl HourlyTodoApp {
             let add_clicked = ui.button("＋ Add task").clicked()
                 || (response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
             if add_clicked && !self.new_task.trim().is_empty() {
+                let had_pending_tasks = self.pending_count() > 0;
                 self.tasks.push(Task {
                     text: self.new_task.trim().to_string(),
                     done: false,
                 });
+                if !had_pending_tasks {
+                    self.last_reminder = Instant::now();
+                    self.snooze_until = None;
+                }
                 self.new_task.clear();
                 self.save();
             }
@@ -356,22 +449,16 @@ impl eframe::App for HourlyTodoApp {
 
         #[cfg(windows)]
         {
-            // Tray events are polled while the app requests a one-second repaint interval.
-            while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-                use tray_icon::MouseButton;
-                match event {
-                    tray_icon::TrayIconEvent::Click { button: MouseButton::Left, .. }
-                    | tray_icon::TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
-                        self.show_window(ctx);
-                    }
-                    _ => {}
-                }
+            // A second launch (for example, from the Start menu) signals this
+            // process instead of creating another copy.
+            if self._instance_guard.activation_requested() {
+                self.show_window(ctx);
             }
-            while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-                match event.id.as_ref() {
-                    "open" => self.show_window(ctx),
-                    "exit" => self.request_exit(ctx),
-                    _ => {}
+
+            while let Ok(action) = self.tray_actions.try_recv() {
+                match action {
+                    TrayAction::Show => self.show_window(ctx),
+                    TrayAction::Exit => self.request_exit(ctx),
                 }
             }
         }
@@ -520,7 +607,55 @@ fn set_windows_startup(enabled: bool) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn acquire_single_instance() -> Result<Option<WindowsInstanceGuard>, String> {
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS},
+        System::Threading::{CreateEventW, CreateMutexW, SetEvent},
+    };
+
+    const MUTEX_NAME: &str = "Local\\HourlyTodo.SingleInstance.Mutex";
+    const EVENT_NAME: &str = "Local\\HourlyTodo.SingleInstance.Activate";
+    let mutex_name: Vec<u16> = OsStr::new(MUTEX_NAME).encode_wide().chain(Some(0)).collect();
+    let event_name: Vec<u16> = OsStr::new(EVENT_NAME).encode_wide().chain(Some(0)).collect();
+
+    unsafe {
+        // Create/open the event first. Both the original and any simultaneous
+        // second launch can then use the same event handle.
+        let activation_event = CreateEventW(null(), 0, 0, event_name.as_ptr());
+        if activation_event.is_null() {
+            return Err("Windows could not create the app activation event".into());
+        }
+
+        let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
+        if mutex.is_null() {
+            CloseHandle(activation_event);
+            return Err("Windows could not create the single-instance mutex".into());
+        }
+
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            SetEvent(activation_event);
+            CloseHandle(activation_event);
+            CloseHandle(mutex);
+            return Ok(None);
+        }
+
+        Ok(Some(WindowsInstanceGuard { mutex, activation_event }))
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    let instance_guard = match acquire_single_instance() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            eprintln!("Single-instance protection could not start: {error}");
+            std::process::exit(1);
+        }
+    };
+
     let start_hidden = std::env::args().any(|argument| argument == "--background");
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app_icon.png"))
         .expect("The bundled application icon must be a valid PNG");
@@ -542,6 +677,15 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Hourly To-Do",
         options,
-        Box::new(|cc| Ok(Box::new(HourlyTodoApp::new(cc)))),
+        Box::new(move |cc| {
+            #[cfg(windows)]
+            {
+                Ok(Box::new(HourlyTodoApp::new(cc, instance_guard)))
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(Box::new(HourlyTodoApp::new(cc)))
+            }
+        }),
     )
 }
