@@ -1,28 +1,46 @@
 # Hourly To-Do
 
-A small Rust + egui Windows desktop to-do list.
+A lightweight Windows desktop to-do list with configurable reminders. Tasks and settings are stored locally on your PC.
 
-## Features
+## Features in version 0.2.0
+
 - Add, complete, and delete tasks.
-- Saves tasks locally as JSON under your Windows local application data folder.
-- Opens a pending-task reminder after 60 minutes while the app is running.
-- Snooze for 15 minutes.
-- Buy Me a Coffee link: https://buymeacoffee.com/akextensions
-- No account, cloud sync, ads, or subscription.
+- Reminders can be set from **5 minutes to 4 hours** in 5-minute increments.
+- Choose a snooze period from **5 to 120 minutes**.
+- Adjust text size from **12 to 28 points**.
+- Closing the window can hide the app in the Windows notification area (system tray) instead of exiting.
+- Restore the app from the tray icon. Right-click the tray icon for **Open** and **Exit**.
+- Optional launch at Windows sign-in. When enabled, the app starts hidden in the tray.
+- Application, window, tray, installer, and shortcut icons are included.
+- Existing task lists from version 0.1.0 are retained; settings are added to the same local data file.
 
-## Build a Windows installer without installing Rust on your PC
-1. Create a **public** repository on GitHub and upload the contents of this folder.
-2. Open **Actions** and enable workflows if GitHub asks.
-3. Select **Build Windows Installer** and click **Run workflow**.
-4. When it finishes, open the workflow run and download `HourlyTodo-Windows-Setup`.
-5. Extract the artifact and run `HourlyTodo-Setup.exe`.
+## Important behavior
 
-GitHub's Windows runner installs Rust and builds the app remotely. Your PC only needs the resulting installer.
+Hourly To-Do must remain running to deliver reminders. Clicking **X** hides it in the system tray when *Keep running in the system tray* is enabled. Use **Settings → Exit Hourly To-Do** or the tray menu's **Exit** command to stop the app completely. Reminders do not run after the app has been fully exited or while Windows is shut down.
 
-To publish a public download, create a tag such as `v0.1.0` and push it; the workflow attaches the installer to a GitHub Release.
+When a reminder is due and there are pending tasks, the app brings its reminder window to the front and displays the incomplete tasks. It does not currently use Windows Action Center toast notifications.
 
-## Important limitations in this first build
-- Keep the app running (minimized is fine) for reminders. Closing it stops reminders.
-- The reminder interval starts when the app launches; this first version does not yet provide Windows startup registration.
-- The app is not digitally signed. Windows SmartScreen may show an unfamiliar-app warning.
-- This project package has not been compiled or tested on Windows in this environment. Verify the GitHub Actions build before distributing it.
+## Install
+
+Download `HourlyTodo-Setup.exe` from the GitHub Actions artifact or a GitHub Release, run it, and follow the installer. The installer creates a Start Menu shortcut and offers an optional desktop shortcut.
+
+## Build on Windows
+
+Install the stable Rust toolchain and Inno Setup, then run:
+
+```powershell
+cargo build --release --target x86_64-pc-windows-msvc
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+```
+
+The installer is created at `output\HourlyTodo-Setup.exe`.
+
+## Local data
+
+Tasks and preferences are stored in:
+
+`%LOCALAPPDATA%\HourlyTodo\tasks.json`
+
+## Support
+
+Buy Me a Coffee: https://buymeacoffee.com/akextensions
